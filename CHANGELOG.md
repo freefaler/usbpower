@@ -1,0 +1,27 @@
+# Changelog
+
+All notable changes to this project are documented here.
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and the project uses [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-19
+
+### Added
+
+- Power in: every USB-PD charger offer with its voltage steps and port, and the offer in use.
+- Live input power, Mac load, battery flow and headroom.
+- Battery charge state with a reason, read from the SMC (read-only): full,
+  macOS charge limit, macOS hold, charge-limiter app, input inhibited, weak charger.
+- Charging bottleneck for the Mac: charger, cable, port or the Mac itself.
+- Per-port cable rating, data-link verdict and the device tree with declared power budgets.
+- Link-speed badges and data-speed notes per device, including USB 2 links on faster ports.
+- Android phones over adb (USB or wireless): live input, USB-PD offer, battery flow,
+  temperature, Type-C roles and what limits charging.
+- Watch mode (`-w`) with an event log: plug-ins, unplugs, drop-and-return,
+  connection glitches and overcurrent.
+- `scripts/ansi2svg.py` to regenerate the README screenshot.
+
+[Unreleased]: https://github.com/freefaler/usbpower/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/freefaler/usbpower/releases/tag/v0.1.0

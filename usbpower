@@ -1,0 +1,823 @@
+#!/usr/bin/env python3
+"""usbpower: show power in and out of this Mac's ports, with bars.
+
+Power in:  every USB-PD charger offer the Mac sees, the one in use, and live
+           input / system load / battery flow from the battery controller.
+Power out: per USB-C port, the cable's rating and every USB device behind it
+           (hubs and docks included), with the current the port allows and
+           the current the device declares it needs.
+
+Device figures are declared budgets from the USB descriptors, not live
+measurements: macOS has no per-port current meter for downstream devices.
+Android phones reachable over adb (USB or wireless debugging) also get live
+lines from the phone itself: USB input volts/amps/watts, charger type, the
+battery's charge flow and temperature, and the Type-C role.
+
+Diagnostics:
+  - why the Mac is or isn't charging (live SMC charge keys, read-only),
+  - the limit on charging speed for the Mac and for adb phones,
+  - the data-speed limit per port and per USB device,
+  - in watch mode: plug-ins, unplugs, drops and overcurrent per port.
+
+Usage: usbpower            one snapshot
+       usbpower -w [SEC]   refresh every SEC seconds (default 2), Ctrl+C to stop
+       usbpower --no-color
+       usbpower --version
+Data sources: WhatCable CLI (--json), ioreg AppleSmartBattery and port
+controllers, AppleSMC (read-only), system_profiler, adb.
+"""
+import ctypes
+import ctypes.util
+import json
+import re
+import os
+import plistlib
+import shutil
+import subprocess
+import sys
+import time
+
+__version__ = "0.1.0"
+
+WHATCABLE_APP = "/Applications/WhatCable.app/Contents/Helpers/whatcable"
+BAR = 24
+USB_VOLTS = 5.0
+
+COLOR = sys.stdout.isatty() and "--no-color" not in sys.argv
+
+
+def c(code, text):
+    return f"\033[{code}m{text}\033[0m" if COLOR else text
+
+
+def dim(t): return c("2", t)
+def bold(t): return c("1", t)
+
+
+def bar(value, total, width=BAR, warn=0.9):
+    """Filled bar for value/total, coloured green, yellow near full, red over."""
+    if not total:
+        return dim("·" * width)
+    frac = value / total
+    filled = min(width, round(frac * width))
+    colour = "32" if frac < warn else ("33" if frac <= 1.0 else "31")
+    return c(colour, "█" * filled) + dim("░" * (width - filled))
+
+
+def run(cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, check=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def whatcable_bin():
+    return shutil.which("whatcable") or (WHATCABLE_APP if os.path.exists(WHATCABLE_APP) else None)
+
+
+# ---------- data ----------
+
+def battery_info():
+    out = run(["ioreg", "-rn", "AppleSmartBattery", "-a"])
+    if not out:
+        return {}
+    try:
+        return plistlib.loads(out)[0]
+    except Exception:
+        return {}
+
+
+# ---------- SMC charge keys (read-only) ----------
+# The AppleSMC user client, as used by powermetrics, smcFanControl and
+# WhatCable's SMCPowerReader. Only key reads (commands 9 and 5), never writes.
+
+class _SMCVers(ctypes.Structure):
+    _fields_ = [("major", ctypes.c_uint8), ("minor", ctypes.c_uint8), ("build", ctypes.c_uint8),
+                ("reserved", ctypes.c_uint8), ("release", ctypes.c_uint16)]
+
+
+class _SMCPLimit(ctypes.Structure):
+    _fields_ = [("version", ctypes.c_uint16), ("length", ctypes.c_uint16), ("cpu", ctypes.c_uint32),
+                ("gpu", ctypes.c_uint32), ("mem", ctypes.c_uint32)]
+
+
+class _SMCKeyInfo(ctypes.Structure):
+    _fields_ = [("dataSize", ctypes.c_uint32), ("dataType", ctypes.c_uint32),
+                ("dataAttributes", ctypes.c_uint8)]
+
+
+class _SMCParam(ctypes.Structure):  # 80 bytes, the kernel's fixed C layout
+    _fields_ = [("key", ctypes.c_uint32), ("vers", _SMCVers), ("pLimit", _SMCPLimit),
+                ("keyInfo", _SMCKeyInfo), ("result", ctypes.c_uint8), ("status", ctypes.c_uint8),
+                ("data8", ctypes.c_uint8), ("data32", ctypes.c_uint32), ("bytes", ctypes.c_uint8 * 32)]
+
+
+SMC_KEYS = ("CH0R", "CHCE", "CHCC", "BSFC", "CHWA", "CHLS", "BUIC", "CHNC", "CHSC", "CHTE", "CH0B", "CH0C")
+_smc_conn = None
+
+
+def smc_keys():
+    """key -> little-endian int for the charge keys this Mac has; {} if SMC is unreachable."""
+    global _smc_conn
+    try:
+        iokit = ctypes.CDLL(ctypes.util.find_library("IOKit"))
+        if _smc_conn is None:
+            iokit.IOServiceMatching.restype = ctypes.c_void_p
+            iokit.IOServiceGetMatchingService.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+            iokit.IOServiceGetMatchingService.restype = ctypes.c_uint32
+            iokit.IOServiceOpen.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+                                            ctypes.POINTER(ctypes.c_uint32)]
+            svc = iokit.IOServiceGetMatchingService(0, iokit.IOServiceMatching(b"AppleSMC"))
+            conn = ctypes.c_uint32()
+            task = ctypes.c_uint32.in_dll(ctypes.CDLL(None), "mach_task_self_")
+            if not svc or iokit.IOServiceOpen(svc, task, 0, ctypes.byref(conn)) != 0:
+                _smc_conn = 0
+                return {}
+            _smc_conn = conn.value
+        if not _smc_conn:
+            return {}
+        iokit.IOConnectCallStructMethod.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+                                                    ctypes.c_size_t, ctypes.c_void_p,
+                                                    ctypes.POINTER(ctypes.c_size_t)]
+
+        def call(p):
+            out = _SMCParam()
+            n = ctypes.c_size_t(ctypes.sizeof(_SMCParam))
+            kr = iokit.IOConnectCallStructMethod(_smc_conn, 2, ctypes.byref(p), ctypes.sizeof(_SMCParam),
+                                                 ctypes.byref(out), ctypes.byref(n))
+            return out if kr == 0 and out.result == 0 else None
+
+        values = {}
+        for key in SMC_KEYS:
+            p = _SMCParam()
+            p.key = int.from_bytes(key.encode(), "big")
+            p.data8 = 9  # get key info
+            info = call(p)
+            if not info or not 0 < info.keyInfo.dataSize <= 8:
+                continue
+            p.keyInfo.dataSize, p.keyInfo.dataType, p.data8 = info.keyInfo.dataSize, info.keyInfo.dataType, 5
+            got = call(p)
+            if got:
+                values[key] = int.from_bytes(bytes(got.bytes[:info.keyInfo.dataSize]), "little")
+        return values
+    except (OSError, AttributeError, ValueError):
+        return {}
+
+
+CHARGE_LIMITER_APPS = ("AlDente", "BatFi", "Battery Toolkit", "batt")
+
+
+def charge_limiter_app():
+    """Name of a running third-party charge limiter, if any."""
+    out = run(["ps", "-axo", "comm="])
+    if not out:
+        return None
+    names = {os.path.basename(line.strip()) for line in out.decode(errors="replace").splitlines()}
+    return next((app for app in CHARGE_LIMITER_APPS if app in names), None)
+
+
+def charge_state(batt, smc):
+    """(colour, short state, explanation) for the Mac battery.
+
+    Order follows WhatCable's BatteryChargeState chain (input inhibited,
+    charger present/able, full, CHNC reasons), plus CHTE / CH0B / CH0C, the
+    keys charge-limiter apps write to switch charging off.
+    """
+    pct = batt.get("CurrentCapacity")
+    if not smc:
+        on = batt.get("IsCharging")
+        return ("32" if on else "33", "charging" if on else "not charging", "SMC unreadable; battery record only")
+    if smc.get("CH0R", 0) & 0xFEFF:
+        return ("33", "on battery", "power input is switched off (CH0R), the Mac runs from the battery while plugged in")
+    if not smc.get("CHCE", 1):
+        return ("2", "on battery", "no charger")
+    if not smc.get("CHCC", 1):
+        return ("33", "on battery", "the charger can't charge (CHCC off): too weak, or still negotiating")
+    chnc = smc.get("CHNC", 0)
+    if smc.get("BSFC") or chnc & 1:
+        return ("32", "full", "battery is full")
+    if smc.get("CHTE") or smc.get("CH0B") or smc.get("CH0C"):
+        app = charge_limiter_app()
+        who = f"{app} is holding the charge" if app else "a charge-limiter app or command switched charging off"
+        return ("33", "on hold", f"{who} at {pct}% (SMC CHTE set)")
+    if chnc & (1 << 24):
+        return ("33", "on hold", f"macOS charge limit reached at {pct}%")
+    if chnc and chnc != (1 << 23):
+        bits = [i for i in range(64) if chnc >> i & 1]
+        hint = "Optimised Battery Charging, heat, or the battery manager"
+        return ("33", "on hold", f"macOS is holding the charge ({hint}; CHNC bits {bits})")
+    if smc.get("CHSC") or batt.get("IsCharging"):
+        slow = (batt.get("ChargerData") or {}).get("SlowChargingReason")
+        return ("32", "charging", f"slowed (reason {slow:#x})" if slow else "")
+    return ("33", "not charging", "no reason reported")
+
+
+def port_counters():
+    """port name -> live flag and lifetime fault counters from the port controllers."""
+    out = run(["ioreg", "-a", "-r", "-k", "Plug Event Count", "-d", "1"])
+    result = {}
+    if not out:
+        return result
+    try:
+        nodes = plistlib.loads(out)
+    except Exception:
+        return result
+    for n in nodes:
+        name = n.get("PortDescription") or n.get("Description")
+        if name:
+            result[name] = {"live": bool(n.get("ConnectionActive")),
+                            "plugs": n.get("Plug Event Count", 0),
+                            "conns": n.get("ConnectionCount", 0),
+                            "overcurrent": n.get("Overcurrent Count", 0)}
+    return result
+
+
+def usb_power_by_location():
+    """location_id -> (available mA, required mA, extra mA) from system_profiler."""
+    out = run(["system_profiler", "SPUSBDataType", "-json"])
+    result = {}
+    if not out:
+        return result
+
+    def walk(items):
+        for it in items:
+            loc = (it.get("location_id") or "").split(" ")[0].lower()
+            if loc and "bus_power" in it:
+                result[loc] = (int(it.get("bus_power", 0)),
+                               int(it.get("bus_power_used", 0)),
+                               int(it.get("extra_current_used", 0)))
+            walk(it.get("_items", []))
+
+    walk(json.loads(out).get("SPUSBDataType", []))
+    return result
+
+
+ADB_PROBE = (
+    "ps=/sys/class/power_supply; "
+    "for f in usb/voltage_now usb/current_now usb/input_current_limit usb/usb_type usb/online "
+    "battery/capacity battery/status battery/current_now battery/voltage_now battery/temp; do "
+    "echo \"$f=$(cat $ps/$f 2>/dev/null)\"; done; "
+    "for t in $ps/tcpm-source-psy-*; do [ -d $t ] && echo \"offer_ma=$(cat $t/current_max)\" "
+    "&& echo \"offer_mv=$(cat $t/voltage_max)\" && echo \"offer_type=$(cat $t/usb_type)\"; done; "
+    "echo model=$(getprop ro.product.model); echo serialno=$(getprop ro.serialno); "
+    "dumpsys usb 2>/dev/null | grep -m3 -E 'current_mode=|power_role=|data_role='"
+)
+
+
+def micro(v):
+    """Android power_supply values are µA/µV; a few devices report mA/mV."""
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        return None
+    return n / 1e6 if abs(n) > 20000 else n / 1e3
+
+
+def adb_phones():
+    """serial -> live readings for every phone adb can reach."""
+    adb = shutil.which("adb")
+    out = run([adb, "devices"]) if adb else None
+    if not out:
+        return {}
+    phones = {}
+    for line in out.decode().splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 2 or parts[1] != "device":
+            continue
+        serial = parts[0]
+        raw = run([adb, "-s", serial, "shell", ADB_PROBE])
+        if not raw:
+            continue
+        kv = {}
+        for row in raw.decode(errors="replace").splitlines():
+            k, _, v = row.strip().partition("=")
+            kv.setdefault(k, v.strip())
+        kv["adb"] = "wifi" if ":" in serial else "usb"
+        # Key by the hardware serial so a phone on USB and Wi-Fi shows once.
+        phones.setdefault(kv.get("serialno") or serial, kv)
+    return phones
+
+
+def phone_lines(kv, indent):
+    """Live charging lines for one adb phone."""
+    lines = []
+    vin, iin = micro(kv.get("usb/voltage_now")), micro(kv.get("usb/current_now"))
+    limit = micro(kv.get("usb/input_current_limit"))
+    usb_type = kv.get("usb/usb_type", "")
+    kind = usb_type[usb_type.find("[") + 1:usb_type.find("]")] if "[" in usb_type else usb_type
+    kind_help = {"SDP": "plain data port, 500 mA", "CDP": "charging data port, up to 1.5 A",
+                 "DCP": "dedicated charger", "PD": "USB-PD", "PD_PPS": "USB-PD PPS",
+                 "C": "USB-C current"}.get(kind, "")
+    pre = indent + "   "
+    if kv.get("usb/online") == "1" and vin is not None and iin is not None:
+        w = vin * iin
+        cap_w = vin * limit if limit else 0
+        # With a Type-C/PD offer the phone charges on that path; the usb psy's
+        # input_current_limit only covers the BC1.2 path and is not the real cap.
+        has_offer = bool(micro(kv.get("offer_ma")))
+        cap = micro(kv.get("offer_ma")) * vin if has_offer else cap_w
+        lines.append(f"{pre}{c('36', 'live in')}  {bar(w, cap or 15, 16)} {vin:.2f} V × {iin:.2f} A = "
+                     f"{bold(f'{w:.1f} W')}"
+                     + (dim(f"  limit {limit:.2f} A") if limit and not has_offer else "")
+                     + (dim(f"  · BC1.2 {kind} ({kind_help})" if kind_help else f"  · BC1.2 {kind}") if kind else ""))
+    else:
+        lines.append(f"{pre}{c('36', 'live in')}  not drawing from USB")
+    oa, ov = micro(kv.get("offer_ma")), micro(kv.get("offer_mv"))
+    if oa and ov and kv.get("usb/online") == "1":
+        otype = kv.get("offer_type", "")
+        otype = otype[otype.find("[") + 1:otype.find("]")] if "[" in otype else otype
+        ow = oa * ov
+        lines.append(f"{pre}port     offers {ov:.0f} V × {oa:.1f} A = {ow:.0f} W" + (f" ({otype})" if otype else ""))
+    level, status = kv.get("battery/capacity"), kv.get("battery/status", "")
+    bi, bv = micro(kv.get("battery/current_now")), micro(kv.get("battery/voltage_now"))
+    bat = f"{pre}battery  {level}% {status.lower()}"
+    if bi is not None and bv is not None:
+        # Sign conventions differ between phones; the status says which way it flows.
+        flow = abs(bi) * bv
+        arrow = "into battery" if status == "Charging" else "from battery"
+        bat += f", {abs(bi):.2f} A {arrow} ({flow:.1f} W)"
+    temp = kv.get("battery/temp")
+    if temp and temp.lstrip("-").isdigit():
+        bat += f", {int(temp) / 10:.1f} °C"
+    lines.append(bat)
+    roles = [kv.get(k) for k in ("current_mode", "power_role", "data_role") if kv.get(k)]
+    if roles:
+        lines.append(dim(f"{pre}type-c   {' / '.join(roles)}"))
+    verdict = phone_limit(kv)
+    if verdict:
+        colour, text = verdict
+        lines.append(f"{pre}{c(colour, 'limit')}    {text}")
+    return lines
+
+
+def phone_limit(kv):
+    """(colour, text): what holds the phone's charging speed back right now."""
+    if kv.get("usb/online") != "1":
+        return None
+    vin, iin = micro(kv.get("usb/voltage_now")), micro(kv.get("usb/current_now"))
+    oa, ov = micro(kv.get("offer_ma")), micro(kv.get("offer_mv"))
+    live = vin * iin if vin is not None and iin is not None else None
+    status = kv.get("battery/status", "")
+    level = kv.get("battery/capacity", "?")
+    temp = kv.get("battery/temp", "")
+    temp_c = int(temp) / 10 if temp.lstrip("-").isdigit() else None
+    if status == "Full":
+        return ("32", f"the phone: battery full at {level}%")
+    if status in ("Not charging", "Discharging"):
+        return ("33", f"the phone: charging is held at {level}% (charge limit or adaptive charging), "
+                      "so it draws only what it uses")
+    if temp_c is not None and temp_c >= 40:
+        return ("33", f"heat: the battery is at {temp_c:.1f} °C, phones slow charging above about 40 °C")
+    if oa and ov and live is not None:
+        offer = oa * ov
+        if live >= 0.85 * offer:
+            return ("33", f"the port: the phone takes {live:.1f} of the {offer:.0f} W offered. "
+                          "A faster port or charger would help")
+        return ("2", f"the phone: it takes {live:.1f} of {offer:.0f} W offered "
+                     "(it sets its own rate by battery level and temperature)")
+    limit = micro(kv.get("usb/input_current_limit"))
+    if limit and live is not None:
+        return ("33", f"the port: no USB-PD, only a BC1.2 current of {limit:.2f} A ({live:.1f} W now)")
+    return None
+
+
+def whatcable_ports():
+    wc = whatcable_bin()
+    if not wc:
+        return None
+    out = run([wc, "--json"])
+    return json.loads(out).get("ports", []) if out else None
+
+
+# ---------- rendering ----------
+
+def fmt_w(mw):
+    return f"{mw / 1000:5.1f} W"
+
+
+def offer_ports(batt, ports):
+    """index in AppleRawAdapterDetails -> WhatCable port, matched on the far end's
+    USB-PD vendor/product ID (FedDetails shares the index). Ties go in port order."""
+    fed = batt.get("FedDetails") or []
+    free = [p for p in (ports or []) if p.get("connectionActive")]
+    result = {}
+    for i, f in enumerate(fed):
+        if not f.get("FedExternalConnected"):
+            continue
+        for p in free:
+            dev = p.get("device") or {}
+            if (dev.get("vendorID"), dev.get("productID")) == (f.get("FedVendorID"), f.get("FedProductID")):
+                result[i] = p
+                free.remove(p)
+                break
+    return result
+
+
+def short_port(p):
+    return (p.get("name") or "?").replace("Port-", "")
+
+
+def mac_limit(batt, ports, in_use, state):
+    """Lines naming what caps the Mac's charging: charger, cable, port or the Mac itself."""
+    used = batt.get("AdapterDetails") or {}
+    offer_w = used.get("Watts") or 0
+    if not offer_w:
+        return []
+    port = offer_ports(batt, ports).get(in_use) if in_use is not None else None
+    pci = batt.get("PortControllerInfo") or []
+    port_w = (pci[in_use].get("PortControllerMaxPower", 0) / 1000) if in_use is not None and in_use < len(pci) else 0
+    cable = (port or {}).get("cable") or {}
+    cable_w = cable.get("maxWatts") or (60 if port else 0)
+    cable_txt = f"cable {cable_w} W" + ("" if cable.get("maxWatts") else " assumed, no e-marker")
+    parts = [cable_txt if cable_w else "", f"port {port_w:.0f} W" if port_w else ""]
+    ceiling = ", ".join(x for x in parts if x)
+    who = short_port(port) if port else "the charger"
+    lines = []
+    if cable_w and cable_w < offer_w:
+        lines.append(f"  {c('31', 'Limit')}       the cable: rated {cable_w} W, below the {offer_w} W on offer from {who}")
+    elif port_w and port_w < offer_w:
+        lines.append(f"  {c('33', 'Limit')}       the Mac port: {port_w:.0f} W max, below the {offer_w} W on offer")
+    else:
+        lines.append(f"  {c('36', 'Limit')}       the charger on {who}: it offers {offer_w} W" + dim(f"  ({ceiling} could carry more)" if ceiling else ""))
+    t = batt.get("PowerTelemetryData") or {}
+    pin = t.get("SystemPowerIn", 0) / 1000
+    if pin and pin < 0.85 * offer_w:
+        why = {"on hold": "the battery is on hold", "full": "the battery is full"}.get(state)
+        tail = f"{why}, so it only needs what it runs on" if why else "it needs no more right now"
+        lines.append(dim(f"              the Mac takes {pin:.0f} of {offer_w} W: {tail}"))
+    elif pin:
+        lines.append(f"              the Mac takes {pin:.0f} of {offer_w} W: {c('33', 'using all of it')}")
+    return lines
+
+
+def power_in(batt, ports, smc):
+    lines = [bold("POWER IN")]
+    raw = batt.get("AppleRawAdapterDetails") or []
+    used = batt.get("AdapterDetails") or {}
+    if not raw and not used:
+        lines.append("  No charger connected, running on battery.")
+    offers = raw or [used]
+    where = offer_ports(batt, ports) if raw else {}
+    used_w = used.get("Watts")
+    in_use = None
+    for i, a in enumerate(offers):
+        w = a.get("Watts", 0)
+        menu = a.get("UsbHvcMenu") or []
+        top = max(menu, key=lambda m: m.get("MaxVoltage", 0) * m.get("MaxCurrent", 0)) if menu else {}
+        v, ma = top.get("MaxVoltage", a.get("AdapterVoltage", 0)), top.get("MaxCurrent", a.get("Current", 0))
+        is_used = in_use is None and w == used_w and used.get("Current") == a.get("Current")
+        if is_used:
+            in_use = i
+        tag = c("1;32", " ◀ in use") if is_used else ""
+        steps = "  ".join(f"{m['MaxVoltage'] / 1000:g}V/{m['MaxCurrent'] / 1000:g}A" for m in menu)
+        src = dim(f"  {short_port(where[i])}") if i in where else ""
+        lines.append(f"  Offer {i + 1}  {bar(w, 100)} {w:3d} W  max {v / 1000:g} V × {ma / 1000:g} A{src}{tag}")
+        if steps:
+            lines.append(dim(f"           steps: {steps}"))
+
+    colour, state, why = charge_state(batt, smc)
+    t = batt.get("PowerTelemetryData") or {}
+    if t:
+        pin, load = t.get("SystemPowerIn", 0), t.get("SystemLoad", 0)
+        bpow = t.get("BatteryPower", 0)
+        cap = (used_w or 0) * 1000
+        lines.append("")
+        lines.append(f"  Input now   {bar(pin, cap)} {fmt_w(pin)}  "
+                     f"({t.get('SystemVoltageIn', 0) / 1000:.2f} V × {t.get('SystemCurrentIn', 0) / 1000:.2f} A)"
+                     + (dim(f"  of {used_w} W offered") if used_w else ""))
+        lines.append(f"  Mac uses    {bar(load, cap)} {fmt_w(load)}")
+        if bpow > 0:
+            flow = c("32", f"+{bpow / 1000:.1f} W into battery")
+        elif bpow < 0:
+            flow = c("33", f"battery adds {-bpow / 1000:.1f} W")
+        else:
+            flow = "no flow"
+        lines.append(f"  Battery     {batt.get('CurrentCapacity')}% {c(colour, state)}, {flow}")
+        if why:
+            lines.append(dim(f"              {why}"))
+        thermal = (batt.get("ChargerData") or {}).get("TimeChargingThermallyLimited")
+        if thermal:
+            lines.append(c("33", f"              charging was slowed by heat for {thermal} s"))
+        if cap:
+            lines.append(f"  Headroom    {max(0, cap - load) / 1000:.1f} W before the battery has to help")
+    lines += mac_limit(batt, ports, in_use, state)
+    return lines
+
+
+SPEED_RE = re.compile(r"\(([\d.]+) ([MG])bps\)")
+
+
+def mbps(dev):
+    m = SPEED_RE.search(dev.get("speed") or "")
+    return float(m.group(1)) * (1000 if m.group(2) == "G" else 1) if m else 0
+
+
+def badge(rate):
+    return f"{rate / 1000:g}G" if rate >= 1000 else f"{rate:g}M"
+
+
+def loc_nibbles(dev):
+    """Hub-port path below the bus byte: 0x02146000 -> [1, 4, 6]."""
+    try:
+        v = int(dev.get("locationID") or "0", 16)
+    except ValueError:
+        return []
+    path = [(v >> (20 - 4 * i)) & 0xF for i in range(6)]
+    return path[:path.index(0)] if 0 in path else path
+
+
+def is_hub(dev):
+    return "hub" in (dev.get("name") or "").lower()
+
+
+def companions(devs):
+    """USB 2 hub (by location) -> its USB 3 twin. A USB 3 hub is two hubs on the
+    bus, one per speed, with the same downstream port numbers. Top level: the
+    single 480M hub pairs with the single SuperSpeed hub; below that, twins are
+    the hubs on the same port number of twin parents."""
+    pairs = {}
+
+    def match(low_list, high_list):
+        for lo in low_list:
+            if not is_hub(lo) or mbps(lo) > 480:
+                continue
+            port = loc_nibbles(lo)[-1:]
+            twins = [h for h in high_list if is_hub(h) and mbps(h) >= 5000 and loc_nibbles(h)[-1:] == port]
+            if len(twins) == 1:
+                pairs[lo.get("locationID")] = twins[0]
+                match(lo.get("children", []), twins[0].get("children", []))
+
+    lows = [d for d in devs if is_hub(d) and mbps(d) <= 480]
+    highs = [d for d in devs if is_hub(d) and mbps(d) >= 5000]
+    if len(lows) == 1 and len(highs) == 1:
+        pairs[lows[0].get("locationID")] = highs[0]
+        match(lows[0].get("children", []), highs[0].get("children", []))
+    return pairs
+
+
+def data_note(dev, parent, pairs):
+    """One-line data-speed verdict for a device, or None when nothing is held back."""
+    rate = mbps(dev)
+    if not rate or is_hub(dev) or parent is None:
+        return None
+    if rate <= 12:
+        return None  # keyboards, receivers, controllers: USB 1.x-class by design
+    twin = pairs.get(parent.get("locationID"))
+    if rate == 480 and twin is not None:
+        port = loc_nibbles(dev)[-1]
+        taken = any(loc_nibbles(ch)[-1:] == [port] for ch in twin.get("children", []))
+        if not taken:
+            return ("33", f"USB 2 link on a {badge(mbps(twin))} port: a USB 2 cable, "
+                          "or the device is in USB 2 mode (or is a USB 2 device)")
+    prate = mbps(parent)
+    if rate >= 5000 and prate > rate:
+        ver = dev.get("usbVersion") or ""
+        if ver.startswith("3.0"):
+            return ("2", f"{badge(rate)} on a {badge(prate)} port: the device's maximum (USB 3.0)")
+        return ("2", f"{badge(rate)} on a {badge(prate)} port: the device or its cable is the slower part")
+    return None
+
+
+def device_lines(devs, power, phones, depth=1, parent=None, pairs=None):
+    lines = []
+    if pairs is None:
+        pairs = companions(devs)
+    for d in devs:
+        serial = d.get("serialNumber")
+        loc = (d.get("locationID") or "").lower()
+        rate = mbps(d)
+        name = d.get("name") or "Unknown device"
+        tag = f" [{badge(rate)}]" if rate else ""
+        indent = "  " + "   " * depth
+        label = f"{indent}{'↳ ' if depth > 1 else '• '}{name}"
+        p = power.get(loc)
+        if p:
+            avail, req, extra = p
+            need = req + extra
+            width = 46 - len(tag)
+            label = ((label[: width - 1] + "…") if len(label) > width else label) + tag
+            label = label.ljust(46)
+        else:
+            label += tag
+        if p:
+            lines.append(f"{label} {bar(need, avail, 16)} {need:4d}/{avail:<4d} mA "
+                         f"{need * USB_VOLTS / 1000:4.1f}/{avail * USB_VOLTS / 1000:.1f} W")
+        else:
+            lines.append(label)
+        note = data_note(d, parent, pairs)
+        if note:
+            lines.append(f"{indent}   {c(note[0], 'data')}     {note[1]}")
+        if serial and serial in phones:
+            lines += phone_lines(phones.pop(serial), indent)
+        lines += device_lines(d.get("children", []), power, phones, depth + 1, d, pairs)
+    return lines
+
+
+def port_data_line(p):
+    """The Mac port's own data verdict: WhatCable's dataLink, or video taking the lanes."""
+    dl = p.get("dataLink") or {}
+    if dl.get("summary"):
+        colour = "33" if dl.get("isWarning") else "32"
+        out = [f"    {c(colour, 'Data')}      {dl['summary']}"]
+        if dl.get("isWarning") and dl.get("detail"):
+            out.append(dim(f"              {dl['detail']}"))
+        return out
+    active = (p.get("transports") or {}).get("active") or []
+    if "DisplayPort" in active and "USB3" not in active and "CIO" not in active:
+        lanes = (p.get("transports") or {}).get("displayPortLanes") or ""
+        return [f"    {c('33', 'Data')}      USB 2 only (480M): the fast lanes carry video" + dim(f"  ({lanes})" if lanes else "")]
+    if "USB3" in active:
+        return [f"    {c('32', 'Data')}      USB 3 link"]
+    if "USB2" in active:
+        return [f"    {c('33', 'Data')}      USB 2 only (480M)"]
+    return []
+
+
+def power_out(ports, power, phones, counters):
+    lines = [bold("PORTS AND DEVICES"),
+             dim("  device bars: declared need / what the port allows, at 5 V (budgets, not measured draw)")]
+    if ports is None:
+        lines.append("  WhatCable not found; install it to see per-port detail.")
+        return lines
+    for p in ports:
+        name = p.get("name", "?")
+        oc = (counters.get(name) or {}).get("overcurrent", 0)
+        oc_txt = c("31", f"  ⚠ overcurrent count {oc}") if oc else ""
+        if not p.get("connectionActive"):
+            lines.append("")
+            lines.append(f"  {bold(name)}  {dim('nothing connected')}{oc_txt}")
+            continue
+        dev = p.get("device") or {}
+        who = dev.get("vendorName") or ""
+        lines.append("")
+        lines.append(f"  {bold(name)}  {p.get('headline', '')}" + (f" · {who}" if who else "") + oc_txt)
+        cable = p.get("cable") or {}
+        if cable:
+            mw = cable.get("maxWatts")
+            lines.append(f"    Cable     {bar(mw or 0, 240)} rated {cable.get('currentRating', '?')}, "
+                         f"up to {mw} W" + dim(f"  ({cable.get('type', '')}, {cable.get('speed', '')})"))
+        else:
+            lines.append(dim("    Cable     no e-marker: assume 3 A / 60 W max"))
+        lines += port_data_line(p)
+        lines += device_lines(p.get("devices", []), power, phones)
+    return lines
+
+
+def other_phones(phones):
+    """adb phones not found in the USB tree (wireless adb, or on another host)."""
+    lines = []
+    for serial, kv in phones.items():
+        how = "over Wi-Fi adb" if kv.get("adb") == "wifi" else "via adb"
+        lines += ["", f"  {bold(kv.get('model') or serial)}  {dim(how + ', not seen on this Mac’s USB')}"]
+        lines += phone_lines(kv, "  ")
+    return lines
+
+
+SETTLE_S = 3.0  # a USB-PD charger flaps CC about 1 s after plug-in; ignore counter moves until then
+MAX_EVENTS = 12
+
+
+class Watcher:
+    """Watch-mode memory: port fault counters per connection, USB devices and
+    adb phones coming and going. Lifetime counters mean nothing on their own;
+    only a rise during one connection is reported (WhatCable's rule)."""
+
+    def __init__(self):
+        self.base = {}       # port -> (counters at baseline, time the port went live)
+        self.devices = None  # key -> (name, port, speed)
+        self.gone = {}       # key -> time it disappeared
+        self.phones = None
+        self.events = []
+
+    def log(self, colour, text):
+        self.events.append(dim(time.strftime("%H:%M:%S")) + "  " + c(colour, text))
+        del self.events[:-MAX_EVENTS]
+
+    def ports(self, counters, now):
+        for name, cnt in counters.items():
+            short = name.replace("Port-", "")
+            if not cnt["live"]:
+                if name in self.base:
+                    self.log("2", f"{short}: disconnected")
+                    del self.base[name]
+                continue
+            if name not in self.base:
+                if self.devices is not None:
+                    self.log("36", f"{short}: connected")
+                self.base[name] = (cnt, now)
+                continue
+            base, since = self.base[name]
+            if now - since < SETTLE_S:
+                self.base[name] = (cnt, since)
+                continue
+            for key, what, colour in (("overcurrent", "overcurrent", "31"),
+                                      ("conns", "reconnected", "33"),
+                                      ("plugs", "plug events", "33")):
+                rise = cnt[key] - base[key]
+                if rise > 0:
+                    extra = " (a flaky contact or cable, or the far end replugged)" if key != "overcurrent" else ""
+                    self.log(colour, f"{short}: {what} +{rise} during this connection{extra}")
+            self.base[name] = (cnt, since)
+
+    def usb(self, ports, now):
+        current = {}
+
+        def walk(devs, port):
+            for d in devs:
+                key = d.get("serialNumber") or f"{d.get('vendorID')}:{d.get('productID')}@{d.get('locationID')}"
+                current[key] = (d.get("name") or "device", port, badge(mbps(d)) if mbps(d) else "")
+                walk(d.get("children", []), port)
+
+        for p in ports or []:
+            walk(p.get("devices", []), short_port(p))
+        if self.devices is not None:
+            for key, (name, port, speed) in current.items():
+                if key not in self.devices:
+                    back = self.gone.pop(key, None)
+                    if back is not None and now - back < 30:
+                        self.log("33", f"{name} dropped and came back after {now - back:.0f} s ({port}, {speed})")
+                    else:
+                        self.log("32", f"{name} connected on {port} ({speed})")
+            for key, (name, port, _) in self.devices.items():
+                if key not in current:
+                    self.gone[key] = now
+                    self.log("2", f"{name} disconnected from {port}")
+        self.devices = current
+
+    def adb(self, phones):
+        current = {k: (v.get("model") or k, v.get("adb")) for k, v in phones.items()}
+        if self.phones is not None:
+            for k, (model, how) in current.items():
+                if k not in self.phones:
+                    self.log("32", f"{model}: adb up ({how})")
+            for k, (model, how) in self.phones.items():
+                if k not in current:
+                    self.log("33", f"{model}: adb lost ({how})")
+        self.phones = current
+
+    def lines(self):
+        out = ["", bold("EVENTS") + dim("  since usbpower started")]
+        return out + (["  " + e for e in self.events] if self.events else [dim("  none yet")])
+
+
+def snapshot(watcher=None):
+    batt = battery_info()
+    phones = adb_phones()
+    ports = whatcable_ports()
+    counters = port_counters()
+    if watcher:
+        now = time.monotonic()
+        watcher.ports(counters, now)
+        watcher.usb(ports, now)
+        watcher.adb(phones)
+    out = power_in(batt, ports, smc_keys()) + [""] + power_out(ports, usb_power_by_location(), dict(phones), counters)
+    out += other_phones(phones_left(ports, phones))
+    if watcher:
+        out += watcher.lines()
+    out += ["", dim(time.strftime("  %H:%M:%S"))]
+    return "\n".join(out)
+
+
+def phones_left(ports, phones):
+    """adb phones that are not in any port's USB tree."""
+    seen = set()
+
+    def walk(devs):
+        for d in devs:
+            seen.add(d.get("serialNumber"))
+            walk(d.get("children", []))
+
+    for p in ports or []:
+        walk(p.get("devices", []))
+    return {k: v for k, v in phones.items() if k not in seen}
+
+
+def main():
+    if "--version" in sys.argv:
+        print(f"usbpower {__version__}")
+        return
+    if "-h" in sys.argv or "--help" in sys.argv:
+        print(__doc__)
+        return
+    if "-w" in sys.argv or "--watch" in sys.argv:
+        flag = "-w" if "-w" in sys.argv else "--watch"
+        i = sys.argv.index(flag)
+        try:
+            interval = float(sys.argv[i + 1])
+        except (IndexError, ValueError):
+            interval = 2.0
+        watcher = Watcher()
+        try:
+            while True:
+                text = snapshot(watcher)
+                sys.stdout.write("\033[H\033[J" + text + "\n")
+                sys.stdout.flush()
+                time.sleep(interval)
+        except KeyboardInterrupt:
+            print()
+        return
+    print(snapshot())
+
+
+if __name__ == "__main__":
+    main()
