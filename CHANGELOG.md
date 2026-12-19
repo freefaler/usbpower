@@ -6,6 +6,13 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `install.sh`: a one-line installer that downloads the latest release, checks its SHA-256 checksum,
+  offers to install WhatCable (through Homebrew, or a signature-checked download) and prints PATH help.
+  Running it again updates usbpower; `--uninstall` removes it.
+- Releases now carry `usbpower` and `usbpower.sha256` as assets, built by a GitHub Actions workflow on each `v*` tag.
+
 ## [0.1.0] - 2026-12-19
 
 ### Added

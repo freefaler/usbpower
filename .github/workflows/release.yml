@@ -1,0 +1,42 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag matches __version__
+        run: |
+          version="$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' usbpower)"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag is $GITHUB_REF_NAME but usbpower says __version__ = \"$version\""
+            exit 1
+          fi
+
+      - name: Build the checksum and release notes
+        run: |
+          sha256sum usbpower > usbpower.sha256
+          awk -v v="${GITHUB_REF_NAME#v}" '
+            index($0, "## [" v "]") == 1 { on = 1; next }
+            /^## \[/ || /^\[.*\]: / { on = 0 }
+            on
+          ' CHANGELOG.md > notes.md
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" usbpower usbpower.sha256 --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" usbpower usbpower.sha256 \
+              --title "usbpower ${GITHUB_REF_NAME#v}" --notes-file notes.md
+          fi

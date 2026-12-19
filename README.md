@@ -43,27 +43,69 @@ what each port, cable and device can do, and what is holding your charging speed
 - **Watch mode.** Refreshes in place. It logs plug-ins, unplugs, devices that drop and come back,
   connection glitches and overcurrent events.
 
-## Quick start
+## Install
 
 ```sh
-# 1. Install WhatCable (free); usbpower reads its CLI for port and cable details.
-#    https://github.com/darrylmorley/whatcable/releases → WhatCable.zip → move to /Applications
-
-# 2. Put usbpower on your PATH
-mkdir -p ~/.local/bin
-curl -fsSL -o ~/.local/bin/usbpower https://raw.githubusercontent.com/freefaler/usbpower/main/usbpower
-chmod +x ~/.local/bin/usbpower
-
-# 3. Run it
-usbpower
+curl -fsSL https://raw.githubusercontent.com/freefaler/usbpower/main/install.sh | sh
 ```
 
-The repository is private, so `curl` only works if you're logged in. Cloning and linking also works:
+Then run `usbpower`.
+
+The installer:
+
+1. downloads the latest release of `usbpower` into `~/.local/bin`
+   and checks it against the release's SHA-256 checksum,
+2. offers to install [WhatCable](https://github.com/darrylmorley/whatcable), which usbpower needs for port and cable details.
+   With Homebrew it runs `brew install --cask whatcable`. Without it, it downloads `WhatCable.zip`
+   and installs it only if the app is signed by WhatCable's developer and the signature verifies,
+3. tells you how to add `~/.local/bin` to your PATH if it isn't there yet.
+
+It needs no `sudo`, and it uses the Python 3 that comes with macOS.
+To read the installer before you run it, open [install.sh](install.sh).
+
+Options go after `sh -s --`:
 
 ```sh
-git clone git@github.com:freefaler/usbpower.git ~/src/usbpower
+curl -fsSL https://raw.githubusercontent.com/freefaler/usbpower/main/install.sh | sh -s -- --version v0.1.0
+```
+
+| Option | What it does |
+| --- | --- |
+| `--version vX.Y.Z` | Install that release instead of the latest. |
+| `--no-whatcable` | Don't offer to install WhatCable. |
+| `--yes` | Install WhatCable without asking, for scripts. |
+| `--uninstall` | Remove usbpower. WhatCable stays. |
+| `USBPOWER_BIN_DIR=…` | Install somewhere other than `~/.local/bin`, for example `curl … \| USBPOWER_BIN_DIR=~/bin sh`. |
+
+**Update:** run the install command again. It replaces usbpower with the latest release.
+
+**Uninstall:** `rm ~/.local/bin/usbpower`, or run the installer with `--uninstall`.
+
+<details>
+<summary>Install by hand</summary>
+
+```sh
+# WhatCable: brew install --cask whatcable
+#   or download WhatCable.zip from https://github.com/darrylmorley/whatcable/releases/latest and move it to /Applications
+
+mkdir -p ~/.local/bin
+curl -fsSL -o ~/.local/bin/usbpower https://github.com/freefaler/usbpower/releases/latest/download/usbpower
+chmod +x ~/.local/bin/usbpower
+```
+
+</details>
+
+<details>
+<summary>Run from a git checkout</summary>
+
+```sh
+git clone https://github.com/freefaler/usbpower.git ~/src/usbpower
 ln -s ~/src/usbpower/usbpower ~/.local/bin/usbpower
 ```
+
+Update with `git -C ~/src/usbpower pull`. The installer leaves a symlinked usbpower alone.
+
+</details>
 
 ## Usage
 
@@ -142,7 +184,7 @@ See [SECURITY.md](SECURITY.md).
 
 | Symptom | Fix |
 | --- | --- |
-| `WhatCable not found` | Install WhatCable into `/Applications`, or put its CLI (`WhatCable.app/Contents/Helpers/whatcable`) on your PATH. |
+| `WhatCable not found` | Run `brew install --cask whatcable`, or run the installer again and answer yes. WhatCable must be in `/Applications`, or its CLI (`WhatCable.app/Contents/Helpers/whatcable`) on your PATH. |
 | No phone lines | Run `adb devices`. The phone must be listed as `device`, not `unauthorized` or `offline`. |
 | Phone charges but never appears on USB | It's charging without a data connection. Try another cable, and check the phone's USB mode. |
 | `Battery … SMC unreadable` | The SMC couldn't be opened. usbpower falls back to the battery record, which can lag up to a minute. |

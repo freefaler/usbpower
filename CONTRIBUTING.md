@@ -35,4 +35,19 @@ Before you paste output, remove anything private: serial numbers, IP addresses a
   python3 scripts/ansi2svg.py < /tmp/shot.ansi > docs/screenshot.svg
   ```
 
+- If you change `install.sh`, run `shellcheck -s sh install.sh`, and test it against a local release folder:
+
+  ```sh
+  mkdir -p /tmp/rel/latest/download && cp usbpower /tmp/rel/latest/download/
+  (cd /tmp/rel/latest/download && shasum -a 256 usbpower > usbpower.sha256)
+  USBPOWER_RELEASES=file:///tmp/rel USBPOWER_BIN_DIR=/tmp/bin sh install.sh --no-whatcable
+  ```
+
 - Add a line under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md).
+
+## Releasing
+
+1. Set `__version__` in `usbpower`, and move the `[Unreleased]` notes in CHANGELOG.md under the new version.
+2. Commit, then tag and push: `git tag vX.Y.Z && git push origin main vX.Y.Z`.
+3. The release workflow checks that the tag matches `__version__`, then publishes the release
+   with `usbpower` and `usbpower.sha256` attached. The installer picks it up straight away.
