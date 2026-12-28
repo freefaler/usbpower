@@ -12,6 +12,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
   offers to install WhatCable (through Homebrew, or a signature-checked download) and prints PATH help.
   Running it again updates usbpower; `--uninstall` removes it.
 - Releases now carry `usbpower` and `usbpower.sha256` as assets, built by a GitHub Actions workflow on each `v*` tag.
+- Per port: the Thunderbolt devices in order (`Chain`), each monitor's mode and verdict (`Display`),
+  and WhatCable's cable warnings.
 
 ### Fixed
 

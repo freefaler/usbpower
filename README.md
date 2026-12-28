@@ -126,8 +126,10 @@ usbpower -h           help
 | `Battery … into battery` | Battery flow from the battery controller, which macOS updates about once a minute. |
 | `Battery … on hold` | The battery isn't charging; the grey line below says why. |
 | `Limit` | The lowest of charger offer, cable rating and port maximum, then how much of it the Mac actually takes. |
-| `Cable` | The cable's e-marker rating. Without an e-marker, assume 3 A / 60 W. |
+| `Cable` | The cable's e-marker rating. Without an e-marker, assume 3 A / 60 W. A ⚠ line appears when WhatCable has a warning about the cable's data. |
+| `Chain` | The Thunderbolt devices on the port, nearest first. A branch gets its own line. |
 | `Data` | The port's data link: full speed, held back, or USB 2 only because video takes the fast lanes. |
+| `Display` | Each monitor on the port, its current mode, and whether something holds the picture back. |
 | `• device [10G]  ████ 896/900 mA` | The device's link speed and the power it **declares** it needs against what the port allows, at 5 V. |
 | `• device [480M]  500 mA allocated` | The same line on macOS 26, which reports only the current it allocates to the device. |
 | `data` under a device | Why the device is slower than its port. |
@@ -152,7 +154,7 @@ usbpower only reads `/sys/class/power_supply` and `dumpsys usb` on the phone. It
 
 | Source | What usbpower takes from it |
 | --- | --- |
-| [WhatCable](https://github.com/darrylmorley/whatcable) CLI (`--json`) | Ports, cables (e-markers), the device tree, data-link and display verdicts |
+| [WhatCable](https://github.com/darrylmorley/whatcable) CLI (`--json`) | Ports, cables (e-markers), the Thunderbolt chain, the device tree, data-link and display verdicts |
 | `ioreg` AppleSmartBattery | Charger offers, the offer in use, battery power, each port's maximum power. Also input and load when the SMC sensors can't be read |
 | `ioreg` port controllers | Per-port plug, connection and overcurrent counters (watch mode) |
 | AppleSMC (read-only) | Live input and system load; live charge keys: charger present, battery full, charge limit, inhibit flags |

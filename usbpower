@@ -7,7 +7,8 @@ Power in:  every USB-PD charger offer the Mac sees, the one in use, live
 Power out: per USB-C port, the cable's rating and every USB device behind it
            (hubs and docks included), with the current the port allows and
            the current the device declares it needs. macOS 26 reports only
-           the current it allocates to the device.
+           the current it allocates to the device. Also the Thunderbolt
+           devices on the port, the monitor's mode, and cable warnings.
 
 Device figures are budgets (declared or allocated), not live
 measurements: macOS has no per-port current meter for downstream devices.
@@ -409,12 +410,28 @@ def phone_limit(kv):
     return None
 
 
+def thunderbolt_chains(switches, parent):
+    """Device names from the switch at index parent outwards, one list per branch."""
+    chains = []
+    for sw in switches:
+        if sw.get("parentSwitchIndex") == parent:
+            name = f"{sw.get('vendorName') or ''} {sw.get('modelName') or ''}".strip() or "Unknown device"
+            chains += [[name] + rest for rest in thunderbolt_chains(switches, sw["index"]) or [[]]]
+    return chains
+
+
 def whatcable_ports():
+    """WhatCable's ports, each with its Thunderbolt "chains" added; None without WhatCable."""
     wc = whatcable_bin()
-    if not wc:
+    out = run([wc, "--json"]) if wc else None
+    if not out:
         return None
-    out = run([wc, "--json"])
-    return json.loads(out).get("ports", []) if out else None
+    data = json.loads(out)
+    ports = data.get("ports", [])
+    for p in ports:
+        root = p.get("thunderboltSwitchIndex")
+        p["chains"] = thunderbolt_chains(data.get("thunderboltSwitches") or [], root) if root is not None else []
+    return ports
 
 
 # ---------- rendering ----------
@@ -663,6 +680,27 @@ def port_data_line(p):
     return []
 
 
+def cable_warnings(cable):
+    lines = []
+    for flag in cable.get("trustFlags") or []:
+        if flag.get("severity") == "warning":
+            lines += [f"              {c('33', '⚠ ' + flag['title'])}", dim(f"              {flag['detail']}")]
+    return lines
+
+
+def display_lines(p):
+    """Each monitor on the port: its current mode and WhatCable's verdict."""
+    lines = []
+    for d in p.get("displays") or []:
+        warn, mode = d.get("isWarning"), d.get("currentMode")
+        shown = f"{mode['width']} × {mode['height']} @ {mode['refreshHz']:.0f} Hz" if mode else ""
+        text = "  ".join(x for x in (d.get("monitorName") or "Monitor", shown) if x)
+        lines.append(f"    {c('33' if warn else '32', 'Display')}   {text}" + dim(f"  ({d.get('summary', '')})"))
+        if warn and d.get("detail"):
+            lines.append(dim(f"              {d['detail']}"))
+    return lines
+
+
 def power_out(ports, power, phones, counters):
     allocated_only = any(avail is None for avail, _, _ in power.values())
     figures = "device figures: current macOS allocates" if allocated_only else "device bars: declared need / what the port allows"
@@ -689,7 +727,10 @@ def power_out(ports, power, phones, counters):
                          f"up to {mw} W" + dim(f"  ({cable.get('type', '')}, {cable.get('speed', '')})"))
         else:
             lines.append(dim("    Cable     no e-marker: assume 3 A / 60 W max"))
+        lines += cable_warnings(cable)
+        lines += [f"    Chain     {' → '.join(chain)}" for chain in p.get("chains") or []]
         lines += port_data_line(p)
+        lines += display_lines(p)
         lines += device_lines(p.get("devices", []), power, phones)
     return lines
 
