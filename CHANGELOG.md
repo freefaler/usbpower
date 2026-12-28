@@ -12,6 +12,16 @@ and the project uses [Semantic Versioning](https://semver.org/).
   offers to install WhatCable (through Homebrew, or a signature-checked download) and prints PATH help.
   Running it again updates usbpower; `--uninstall` removes it.
 - Releases now carry `usbpower` and `usbpower.sha256` as assets, built by a GitHub Actions workflow on each `v*` tag.
+- Per port: the Thunderbolt devices in order (`Chain`), each monitor's mode and verdict (`Display`),
+  and WhatCable's cable warnings.
+
+### Fixed
+
+- `Input now` and `Mac uses` are live. They came from the battery record, which macOS refreshes
+  about once a minute, so watch mode repeated the same figure. They now come from the SMC power sensors,
+  with the battery record as the fallback.
+- Device current is back on macOS 26, where `system_profiler SPUSBDataType` is empty. It now falls back to
+  `SPUSBHostDataType`, which reports only the current allocated to each device, so there is no bar.
 
 ## [0.1.0] - 2026-12-19
 

@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """usbpower: show power in and out of this Mac's ports, with bars.
 
-Power in:  every USB-PD charger offer the Mac sees, the one in use, and live
-           input / system load / battery flow from the battery controller.
+Power in:  every USB-PD charger offer the Mac sees, the one in use, live
+           input / system load from the SMC sensors, and battery flow from
+           the battery controller (updated about once a minute).
 Power out: per USB-C port, the cable's rating and every USB device behind it
            (hubs and docks included), with the current the port allows and
-           the current the device declares it needs.
+           the current the device declares it needs. macOS 26 reports only
+           the current it allocates to the device. Also the Thunderbolt
+           devices on the port, the monitor's mode, and cable warnings.
 
-Device figures are declared budgets from the USB descriptors, not live
+Device figures are budgets (declared or allocated), not live
 measurements: macOS has no per-port current meter for downstream devices.
 Android phones reachable over adb (USB or wireless debugging) also get live
 lines from the phone itself: USB input volts/amps/watts, charger type, the
@@ -33,6 +36,7 @@ import re
 import os
 import plistlib
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -87,7 +91,7 @@ def battery_info():
         return {}
 
 
-# ---------- SMC charge keys (read-only) ----------
+# ---------- SMC keys (read-only) ----------
 # The AppleSMC user client, as used by powermetrics, smcFanControl and
 # WhatCable's SMCPowerReader. Only key reads (commands 9 and 5), never writes.
 
@@ -113,11 +117,14 @@ class _SMCParam(ctypes.Structure):  # 80 bytes, the kernel's fixed C layout
 
 
 SMC_KEYS = ("CH0R", "CHCE", "CHCC", "BSFC", "CHWA", "CHLS", "BUIC", "CHNC", "CHSC", "CHTE", "CH0B", "CH0C")
+# SMC sensor (W, V, A) -> the PowerTelemetryData field (mW, mV, mA) it keeps live
+SMC_POWER = {"PDTR": "SystemPowerIn", "VD0R": "SystemVoltageIn", "ID0R": "SystemCurrentIn", "PSTR": "SystemLoad"}
 _smc_conn = None
 
 
-def smc_keys():
-    """key -> little-endian int for the charge keys this Mac has; {} if SMC is unreachable."""
+def smc_keys(keys=SMC_KEYS):
+    """key -> value (float sensors as float, the rest as little-endian int) for
+    the keys this Mac has; {} if SMC is unreachable."""
     global _smc_conn
     try:
         iokit = ctypes.CDLL(ctypes.util.find_library("IOKit"))
@@ -148,7 +155,7 @@ def smc_keys():
             return out if kr == 0 and out.result == 0 else None
 
         values = {}
-        for key in SMC_KEYS:
+        for key in keys:
             p = _SMCParam()
             p.key = int.from_bytes(key.encode(), "big")
             p.data8 = 9  # get key info
@@ -158,10 +165,21 @@ def smc_keys():
             p.keyInfo.dataSize, p.keyInfo.dataType, p.data8 = info.keyInfo.dataSize, info.keyInfo.dataType, 5
             got = call(p)
             if got:
-                values[key] = int.from_bytes(bytes(got.bytes[:info.keyInfo.dataSize]), "little")
+                data = bytes(got.bytes[:info.keyInfo.dataSize])
+                is_float = info.keyInfo.dataType == int.from_bytes(b"flt ", "big")
+                values[key] = struct.unpack("<f", data)[0] if is_float else int.from_bytes(data, "little")
         return values
     except (OSError, AttributeError, ValueError):
         return {}
+
+
+def live_telemetry(record):
+    """The battery record's PowerTelemetryData, which macOS refreshes about once a
+    minute, with input and load read live from the SMC when it has every sensor."""
+    sensors = smc_keys(SMC_POWER)
+    if not record or len(sensors) < len(SMC_POWER):
+        return record
+    return {**record, **{field: sensors[key] * 1000 for key, field in SMC_POWER.items()}}
 
 
 CHARGE_LIMITER_APPS = ("AlDente", "BatFi", "Battery Toolkit", "batt")
@@ -233,11 +251,13 @@ def port_counters():
 
 
 def usb_power_by_location():
-    """location_id -> (available mA, required mA, extra mA) from system_profiler."""
-    out = run(["system_profiler", "SPUSBDataType", "-json"])
+    """location_id -> (available mA, required mA, extra mA) from system_profiler.
+    macOS 26 reports only the allocated current: available is None there."""
     result = {}
-    if not out:
-        return result
+
+    def items_of(data_type):
+        out = run(["system_profiler", data_type, "-json"])
+        return json.loads(out).get(data_type, []) if out else []
 
     def walk(items):
         for it in items:
@@ -248,7 +268,16 @@ def usb_power_by_location():
                                int(it.get("extra_current_used", 0)))
             walk(it.get("_items", []))
 
-    walk(json.loads(out).get("SPUSBDataType", []))
+    def walk_host(items):  # macOS 26: "USBDeviceKeyPowerAllocation": "2.5 W (500 mA)"
+        for it in items:
+            allocated = re.search(r"\((\d+) mA\)", it.get("USBDeviceKeyPowerAllocation", ""))
+            if allocated:
+                result[it.get("USBKeyLocationID", "").lower()] = (None, int(allocated.group(1)), 0)
+            walk_host(it.get("_items", []))
+
+    walk(items_of("SPUSBDataType"))
+    if not result:
+        walk_host(items_of("SPUSBHostDataType"))
     return result
 
 
@@ -381,12 +410,28 @@ def phone_limit(kv):
     return None
 
 
+def thunderbolt_chains(switches, parent):
+    """Device names from the switch at index parent outwards, one list per branch."""
+    chains = []
+    for sw in switches:
+        if sw.get("parentSwitchIndex") == parent:
+            name = f"{sw.get('vendorName') or ''} {sw.get('modelName') or ''}".strip() or "Unknown device"
+            chains += [[name] + rest for rest in thunderbolt_chains(switches, sw["index"]) or [[]]]
+    return chains
+
+
 def whatcable_ports():
+    """WhatCable's ports, each with its Thunderbolt "chains" added; None without WhatCable."""
     wc = whatcable_bin()
-    if not wc:
+    out = run([wc, "--json"]) if wc else None
+    if not out:
         return None
-    out = run([wc, "--json"])
-    return json.loads(out).get("ports", []) if out else None
+    data = json.loads(out)
+    ports = data.get("ports", [])
+    for p in ports:
+        root = p.get("thunderboltSwitchIndex")
+        p["chains"] = thunderbolt_chains(data.get("thunderboltSwitches") or [], root) if root is not None else []
+    return ports
 
 
 # ---------- rendering ----------
@@ -599,7 +644,9 @@ def device_lines(devs, power, phones, depth=1, parent=None, pairs=None):
             label = label.ljust(46)
         else:
             label += tag
-        if p:
+        if p and avail is None:
+            lines.append(f"{label} {need:4d} mA allocated {need * USB_VOLTS / 1000:4.1f} W")
+        elif p:
             lines.append(f"{label} {bar(need, avail, 16)} {need:4d}/{avail:<4d} mA "
                          f"{need * USB_VOLTS / 1000:4.1f}/{avail * USB_VOLTS / 1000:.1f} W")
         else:
@@ -633,9 +680,31 @@ def port_data_line(p):
     return []
 
 
+def cable_warnings(cable):
+    lines = []
+    for flag in cable.get("trustFlags") or []:
+        if flag.get("severity") == "warning":
+            lines += [f"              {c('33', '⚠ ' + flag['title'])}", dim(f"              {flag['detail']}")]
+    return lines
+
+
+def display_lines(p):
+    """Each monitor on the port: its current mode and WhatCable's verdict."""
+    lines = []
+    for d in p.get("displays") or []:
+        warn, mode = d.get("isWarning"), d.get("currentMode")
+        shown = f"{mode['width']} × {mode['height']} @ {mode['refreshHz']:.0f} Hz" if mode else ""
+        text = "  ".join(x for x in (d.get("monitorName") or "Monitor", shown) if x)
+        lines.append(f"    {c('33' if warn else '32', 'Display')}   {text}" + dim(f"  ({d.get('summary', '')})"))
+        if warn and d.get("detail"):
+            lines.append(dim(f"              {d['detail']}"))
+    return lines
+
+
 def power_out(ports, power, phones, counters):
-    lines = [bold("PORTS AND DEVICES"),
-             dim("  device bars: declared need / what the port allows, at 5 V (budgets, not measured draw)")]
+    allocated_only = any(avail is None for avail, _, _ in power.values())
+    figures = "device figures: current macOS allocates" if allocated_only else "device bars: declared need / what the port allows"
+    lines = [bold("PORTS AND DEVICES"), dim(f"  {figures}, at 5 V (budgets, not measured draw)")]
     if ports is None:
         lines.append("  WhatCable not found; install it to see per-port detail.")
         return lines
@@ -658,7 +727,10 @@ def power_out(ports, power, phones, counters):
                          f"up to {mw} W" + dim(f"  ({cable.get('type', '')}, {cable.get('speed', '')})"))
         else:
             lines.append(dim("    Cable     no e-marker: assume 3 A / 60 W max"))
+        lines += cable_warnings(cable)
+        lines += [f"    Chain     {' → '.join(chain)}" for chain in p.get("chains") or []]
         lines += port_data_line(p)
+        lines += display_lines(p)
         lines += device_lines(p.get("devices", []), power, phones)
     return lines
 
@@ -762,6 +834,7 @@ class Watcher:
 
 def snapshot(watcher=None):
     batt = battery_info()
+    batt["PowerTelemetryData"] = live_telemetry(batt.get("PowerTelemetryData"))
     phones = adb_phones()
     ports = whatcable_ports()
     counters = port_counters()
