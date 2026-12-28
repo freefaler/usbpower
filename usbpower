@@ -6,9 +6,10 @@ Power in:  every USB-PD charger offer the Mac sees, the one in use, live
            the battery controller (updated about once a minute).
 Power out: per USB-C port, the cable's rating and every USB device behind it
            (hubs and docks included), with the current the port allows and
-           the current the device declares it needs.
+           the current the device declares it needs. macOS 26 reports only
+           the current it allocates to the device.
 
-Device figures are declared budgets from the USB descriptors, not live
+Device figures are budgets (declared or allocated), not live
 measurements: macOS has no per-port current meter for downstream devices.
 Android phones reachable over adb (USB or wireless debugging) also get live
 lines from the phone itself: USB input volts/amps/watts, charger type, the
@@ -249,11 +250,13 @@ def port_counters():
 
 
 def usb_power_by_location():
-    """location_id -> (available mA, required mA, extra mA) from system_profiler."""
-    out = run(["system_profiler", "SPUSBDataType", "-json"])
+    """location_id -> (available mA, required mA, extra mA) from system_profiler.
+    macOS 26 reports only the allocated current: available is None there."""
     result = {}
-    if not out:
-        return result
+
+    def items_of(data_type):
+        out = run(["system_profiler", data_type, "-json"])
+        return json.loads(out).get(data_type, []) if out else []
 
     def walk(items):
         for it in items:
@@ -264,7 +267,16 @@ def usb_power_by_location():
                                int(it.get("extra_current_used", 0)))
             walk(it.get("_items", []))
 
-    walk(json.loads(out).get("SPUSBDataType", []))
+    def walk_host(items):  # macOS 26: "USBDeviceKeyPowerAllocation": "2.5 W (500 mA)"
+        for it in items:
+            allocated = re.search(r"\((\d+) mA\)", it.get("USBDeviceKeyPowerAllocation", ""))
+            if allocated:
+                result[it.get("USBKeyLocationID", "").lower()] = (None, int(allocated.group(1)), 0)
+            walk_host(it.get("_items", []))
+
+    walk(items_of("SPUSBDataType"))
+    if not result:
+        walk_host(items_of("SPUSBHostDataType"))
     return result
 
 
@@ -615,7 +627,9 @@ def device_lines(devs, power, phones, depth=1, parent=None, pairs=None):
             label = label.ljust(46)
         else:
             label += tag
-        if p:
+        if p and avail is None:
+            lines.append(f"{label} {need:4d} mA allocated {need * USB_VOLTS / 1000:4.1f} W")
+        elif p:
             lines.append(f"{label} {bar(need, avail, 16)} {need:4d}/{avail:<4d} mA "
                          f"{need * USB_VOLTS / 1000:4.1f}/{avail * USB_VOLTS / 1000:.1f} W")
         else:
@@ -650,8 +664,9 @@ def port_data_line(p):
 
 
 def power_out(ports, power, phones, counters):
-    lines = [bold("PORTS AND DEVICES"),
-             dim("  device bars: declared need / what the port allows, at 5 V (budgets, not measured draw)")]
+    allocated_only = any(avail is None for avail, _, _ in power.values())
+    figures = "device figures: current macOS allocates" if allocated_only else "device bars: declared need / what the port allows"
+    lines = [bold("PORTS AND DEVICES"), dim(f"  {figures}, at 5 V (budgets, not measured draw)")]
     if ports is None:
         lines.append("  WhatCable not found; install it to see per-port detail.")
         return lines

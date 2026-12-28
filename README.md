@@ -129,13 +129,14 @@ usbpower -h           help
 | `Cable` | The cable's e-marker rating. Without an e-marker, assume 3 A / 60 W. |
 | `Data` | The port's data link: full speed, held back, or USB 2 only because video takes the fast lanes. |
 | `• device [10G]  ████ 896/900 mA` | The device's link speed and the power it **declares** it needs against what the port allows, at 5 V. |
+| `• device [480M]  500 mA allocated` | The same line on macOS 26, which reports only the current it allocates to the device. |
 | `data` under a device | Why the device is slower than its port. |
 | `live in` / `port` / `limit` under a phone | Readings from the phone over adb. These are **measured**, not declared. |
 
 Bars are green below 90 %, yellow up to 100 % and red above.
 
 > **Measured or declared?** Mac input, load, battery flow and phone figures are measurements.
-> The figures for devices behind a port are the budgets the devices declare.
+> The figures for devices behind a port are budgets: what the devices declare, or on macOS 26 what macOS allocates to them.
 > macOS on Apple Silicon laptops has no per-port meter for what each downstream device actually draws.
 
 ## Android phones
@@ -156,6 +157,7 @@ usbpower only reads `/sys/class/power_supply` and `dumpsys usb` on the phone. It
 | `ioreg` port controllers | Per-port plug, connection and overcurrent counters (watch mode) |
 | AppleSMC (read-only) | Live input and system load; live charge keys: charger present, battery full, charge limit, inhibit flags |
 | `system_profiler SPUSBDataType` | Each device's declared current and the current its port allows |
+| `system_profiler SPUSBHostDataType` (macOS 26) | The current macOS allocates to each device |
 | `adb` | Phone readings |
 
 Everything is read-only. usbpower never writes SMC keys, system settings or phone settings.
@@ -175,7 +177,7 @@ See [SECURITY.md](SECURITY.md).
 
 ## Requirements
 
-- macOS on Apple Silicon. Tested on macOS 15 with an M1 Max.
+- macOS on Apple Silicon. Tested on macOS 15 and macOS 26 with an M1 Max.
 - Python 3.9 or newer. The one that ships with macOS is enough; no packages are needed.
 - [WhatCable](https://github.com/darrylmorley/whatcable) 1.5 or newer in `/Applications`,
   or `whatcable` on your PATH.
