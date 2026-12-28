@@ -23,7 +23,7 @@ Diagnostics:
   - in watch mode: plug-ins, unplugs, drops and overcurrent per port.
 
 Usage: usbpower            one snapshot
-       usbpower -w [SEC]   refresh every SEC seconds (default 2), Ctrl+C to stop
+       usbpower -w [SEC]   refresh every SEC seconds (default 2); ↑/↓ scroll, q or Ctrl+C to stop
        usbpower --no-color
        usbpower --version
 Data sources: WhatCable CLI (--json), ioreg AppleSmartBattery and port
@@ -35,11 +35,16 @@ import json
 import re
 import os
 import plistlib
+import queue
+import select
 import shutil
 import struct
 import subprocess
 import sys
+import termios
+import threading
 import time
+import tty
 
 __version__ = "0.1.0"
 
@@ -865,6 +870,72 @@ def phones_left(ports, phones):
     return {k: v for k, v in phones.items() if k not in seen}
 
 
+def wrap_ansi(line, width):
+    """Split a line into rows of width visible characters; colour codes take no room."""
+    rows, used = [""], 0
+    for token in re.findall(r"\033\[[\d;]*m|.", line):
+        if not token.startswith("\033"):
+            if used == width:
+                rows.append("")
+                used = 0
+            used += 1
+        rows[-1] += token
+    return rows
+
+
+def screen(text, top, cols, height):
+    """(terminal output, clamped top row) for the part of text that fits, plus a key hint."""
+    rows = [row for line in text.split("\n") for row in wrap_ansi(line, cols)]
+    page = max(1, height - 1)
+    top = max(0, min(top, len(rows) - page))
+    shown = rows[top:top + page]
+    hint = "  q quit"
+    if len(rows) > page:
+        hint = f"  ↑/↓ scroll · q quit · lines {top + 1}-{top + len(shown)} of {len(rows)}"
+    # Clear each row before writing it: clearing after a full-width row eats its last character.
+    return "\033[H" + "\r\n".join(f"\033[2K{row}\033[0m" for row in shown + [dim(hint[:cols])]) + "\033[J", top
+
+
+def watch(interval):
+    """Full-screen watch mode. Readings run in a thread so keys respond during a refresh."""
+    watcher, frames = Watcher(), queue.SimpleQueue()
+
+    def refresh():
+        try:
+            while True:
+                frames.put(snapshot(watcher))
+                time.sleep(interval)
+        except Exception as e:
+            frames.put(e)
+
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    text, top, drawn = "  Reading ports…", 0, None
+    try:
+        tty.setcbreak(fd)
+        sys.stdout.write("\033[?1049h\033[?25l")  # alternate screen, hidden cursor
+        threading.Thread(target=refresh, daemon=True).start()
+        while True:
+            while not frames.empty():
+                text = frames.get()
+                if isinstance(text, Exception):
+                    raise text
+            out, top = screen(text, top, *shutil.get_terminal_size())
+            if out != drawn:
+                sys.stdout.write(out)
+                sys.stdout.flush()
+                drawn = out
+            if select.select([fd], [], [], 0.1)[0]:
+                keys = os.read(fd, 1024)
+                if not keys or b"q" in keys:
+                    return
+                top += len(re.findall(rb"\033[\[O]B", keys)) - len(re.findall(rb"\033[\[O]A", keys))
+    finally:
+        sys.stdout.write("\033[?25h\033[?1049l")
+        sys.stdout.flush()
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+
+
 def main():
     if "--version" in sys.argv:
         print(f"usbpower {__version__}")
@@ -879,8 +950,11 @@ def main():
             interval = float(sys.argv[i + 1])
         except (IndexError, ValueError):
             interval = 2.0
-        watcher = Watcher()
         try:
+            if sys.stdin.isatty() and sys.stdout.isatty():
+                watch(interval)
+                return
+            watcher = Watcher()
             while True:
                 text = snapshot(watcher)
                 sys.stdout.write("\033[H\033[J" + text + "\n")
