@@ -22,6 +22,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
   with the battery record as the fallback.
 - Device current is back on macOS 26, where `system_profiler SPUSBDataType` is empty. It now falls back to
   `SPUSBHostDataType`, which reports only the current allocated to each device, so there is no bar.
+- Watch mode no longer fills the scrollback when its output is taller than the window. It runs full screen,
+  ↑/↓ scroll and `q` quits.
 
 ## [0.1.0] - 2026-12-19
 

@@ -40,7 +40,7 @@ what each port, cable and device can do, and what is holding your charging speed
   than its port allows, and a note when a monitor's video takes the fast lanes.
 - **Android phones over adb.** Live voltage, current and watts from the phone itself, the USB-PD offer it sees,
   battery flow and temperature, and what limits its charging. Works over USB or wireless debugging.
-- **Watch mode.** Refreshes in place. It logs plug-ins, unplugs, devices that drop and come back,
+- **Watch mode.** Refreshes in place, full screen, and scrolls with the arrow keys. It logs plug-ins, unplugs, devices that drop and come back,
   connection glitches and overcurrent events.
 
 ## Install
@@ -111,7 +111,7 @@ Update with `git -C ~/src/usbpower pull`. The installer leaves a symlinked usbpo
 
 ```text
 usbpower              one snapshot
-usbpower -w [SEC]     watch mode: refresh every SEC seconds (default 2), Ctrl+C to stop
+usbpower -w [SEC]     watch mode: refresh every SEC seconds (default 2); ↑/↓ scroll, q or Ctrl+C to stop
 usbpower --no-color   plain text, for logs and pipes
 usbpower --version    print the version
 usbpower -h           help
