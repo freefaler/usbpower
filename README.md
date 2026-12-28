@@ -122,7 +122,8 @@ usbpower -h           help
 | Line | What it means |
 | --- | --- |
 | `Offer N … ◀ in use` | A USB-PD charger's best offer. The steps are every voltage/current pair it advertises. The Mac charges from one port at a time. |
-| `Input now` / `Mac uses` | Live power from the battery controller. The bar is scaled to the offer in use. |
+| `Input now` / `Mac uses` | Live power from the SMC sensors. Each sensor averages on its own, so the two can differ for a moment. The bar is scaled to the offer in use. |
+| `Battery … into battery` | Battery flow from the battery controller, which macOS updates about once a minute. |
 | `Battery … on hold` | The battery isn't charging; the grey line below says why. |
 | `Limit` | The lowest of charger offer, cable rating and port maximum, then how much of it the Mac actually takes. |
 | `Cable` | The cable's e-marker rating. Without an e-marker, assume 3 A / 60 W. |
@@ -133,7 +134,7 @@ usbpower -h           help
 
 Bars are green below 90 %, yellow up to 100 % and red above.
 
-> **Measured or declared?** Mac input, battery flow and phone figures are live measurements.
+> **Measured or declared?** Mac input, load, battery flow and phone figures are measurements.
 > The figures for devices behind a port are the budgets the devices declare.
 > macOS on Apple Silicon laptops has no per-port meter for what each downstream device actually draws.
 
@@ -151,9 +152,9 @@ usbpower only reads `/sys/class/power_supply` and `dumpsys usb` on the phone. It
 | Source | What usbpower takes from it |
 | --- | --- |
 | [WhatCable](https://github.com/darrylmorley/whatcable) CLI (`--json`) | Ports, cables (e-markers), the device tree, data-link and display verdicts |
-| `ioreg` AppleSmartBattery | Charger offers, the offer in use, live input, load and battery power, each port's maximum power |
+| `ioreg` AppleSmartBattery | Charger offers, the offer in use, battery power, each port's maximum power. Also input and load when the SMC sensors can't be read |
 | `ioreg` port controllers | Per-port plug, connection and overcurrent counters (watch mode) |
-| AppleSMC (read-only) | Live charge keys: charger present, battery full, charge limit, inhibit flags |
+| AppleSMC (read-only) | Live input and system load; live charge keys: charger present, battery full, charge limit, inhibit flags |
 | `system_profiler SPUSBDataType` | Each device's declared current and the current its port allows |
 | `adb` | Phone readings |
 
@@ -187,7 +188,7 @@ See [SECURITY.md](SECURITY.md).
 | `WhatCable not found` | Run `brew install --cask whatcable`, or run the installer again and answer yes. WhatCable must be in `/Applications`, or its CLI (`WhatCable.app/Contents/Helpers/whatcable`) on your PATH. |
 | No phone lines | Run `adb devices`. The phone must be listed as `device`, not `unauthorized` or `offline`. |
 | Phone charges but never appears on USB | It's charging without a data connection. Try another cable, and check the phone's USB mode. |
-| `Battery … SMC unreadable` | The SMC couldn't be opened. usbpower falls back to the battery record, which can lag up to a minute. |
+| `Battery … SMC unreadable` | The SMC couldn't be opened. usbpower falls back to the battery record, which can lag up to a minute, for the charge state, input and load. |
 
 ## Contributing
 

@@ -13,6 +13,12 @@ and the project uses [Semantic Versioning](https://semver.org/).
   Running it again updates usbpower; `--uninstall` removes it.
 - Releases now carry `usbpower` and `usbpower.sha256` as assets, built by a GitHub Actions workflow on each `v*` tag.
 
+### Fixed
+
+- `Input now` and `Mac uses` are live. They came from the battery record, which macOS refreshes
+  about once a minute, so watch mode repeated the same figure. They now come from the SMC power sensors,
+  with the battery record as the fallback.
+
 ## [0.1.0] - 2026-12-19
 
 ### Added

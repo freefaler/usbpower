@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """usbpower: show power in and out of this Mac's ports, with bars.
 
-Power in:  every USB-PD charger offer the Mac sees, the one in use, and live
-           input / system load / battery flow from the battery controller.
+Power in:  every USB-PD charger offer the Mac sees, the one in use, live
+           input / system load from the SMC sensors, and battery flow from
+           the battery controller (updated about once a minute).
 Power out: per USB-C port, the cable's rating and every USB device behind it
            (hubs and docks included), with the current the port allows and
            the current the device declares it needs.
@@ -33,6 +34,7 @@ import re
 import os
 import plistlib
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -87,7 +89,7 @@ def battery_info():
         return {}
 
 
-# ---------- SMC charge keys (read-only) ----------
+# ---------- SMC keys (read-only) ----------
 # The AppleSMC user client, as used by powermetrics, smcFanControl and
 # WhatCable's SMCPowerReader. Only key reads (commands 9 and 5), never writes.
 
@@ -113,11 +115,14 @@ class _SMCParam(ctypes.Structure):  # 80 bytes, the kernel's fixed C layout
 
 
 SMC_KEYS = ("CH0R", "CHCE", "CHCC", "BSFC", "CHWA", "CHLS", "BUIC", "CHNC", "CHSC", "CHTE", "CH0B", "CH0C")
+# SMC sensor (W, V, A) -> the PowerTelemetryData field (mW, mV, mA) it keeps live
+SMC_POWER = {"PDTR": "SystemPowerIn", "VD0R": "SystemVoltageIn", "ID0R": "SystemCurrentIn", "PSTR": "SystemLoad"}
 _smc_conn = None
 
 
-def smc_keys():
-    """key -> little-endian int for the charge keys this Mac has; {} if SMC is unreachable."""
+def smc_keys(keys=SMC_KEYS):
+    """key -> value (float sensors as float, the rest as little-endian int) for
+    the keys this Mac has; {} if SMC is unreachable."""
     global _smc_conn
     try:
         iokit = ctypes.CDLL(ctypes.util.find_library("IOKit"))
@@ -148,7 +153,7 @@ def smc_keys():
             return out if kr == 0 and out.result == 0 else None
 
         values = {}
-        for key in SMC_KEYS:
+        for key in keys:
             p = _SMCParam()
             p.key = int.from_bytes(key.encode(), "big")
             p.data8 = 9  # get key info
@@ -158,10 +163,21 @@ def smc_keys():
             p.keyInfo.dataSize, p.keyInfo.dataType, p.data8 = info.keyInfo.dataSize, info.keyInfo.dataType, 5
             got = call(p)
             if got:
-                values[key] = int.from_bytes(bytes(got.bytes[:info.keyInfo.dataSize]), "little")
+                data = bytes(got.bytes[:info.keyInfo.dataSize])
+                is_float = info.keyInfo.dataType == int.from_bytes(b"flt ", "big")
+                values[key] = struct.unpack("<f", data)[0] if is_float else int.from_bytes(data, "little")
         return values
     except (OSError, AttributeError, ValueError):
         return {}
+
+
+def live_telemetry(record):
+    """The battery record's PowerTelemetryData, which macOS refreshes about once a
+    minute, with input and load read live from the SMC when it has every sensor."""
+    sensors = smc_keys(SMC_POWER)
+    if not record or len(sensors) < len(SMC_POWER):
+        return record
+    return {**record, **{field: sensors[key] * 1000 for key, field in SMC_POWER.items()}}
 
 
 CHARGE_LIMITER_APPS = ("AlDente", "BatFi", "Battery Toolkit", "batt")
@@ -762,6 +778,7 @@ class Watcher:
 
 def snapshot(watcher=None):
     batt = battery_info()
+    batt["PowerTelemetryData"] = live_telemetry(batt.get("PowerTelemetryData"))
     phones = adb_phones()
     ports = whatcable_ports()
     counters = port_counters()
